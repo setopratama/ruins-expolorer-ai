@@ -1,0 +1,13 @@
+# Data folder (contains player and world state)
+ruins_data/
+
+# PHP specific
+.phpunit.result.cache
+.php-cs-fixer.cache
+
+# IDE and System files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
