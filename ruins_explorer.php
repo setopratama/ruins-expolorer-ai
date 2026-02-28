@@ -42,7 +42,7 @@ class AIEngine {
     }
 
     // ── WORLD GENERATOR ────────────────────────────
-    public static function generateLocation(string $locationId, int $depth = 1): array {
+    public static function generateLocation(string $locationId, int $depth = 1, int $forcedSubCount = 0, string $forcedType = '', string $forcedName = ''): array {
         $types = [
             'abandoned_office'    => ['Gedung Kantor Terbengkalai', 'Reruntuhan perkantoran era lama, kertas berserakan, lemari besi berkarat'],
             'old_mansion'         => ['Rumah Tua Bangsawan', 'Kediaman mewah yang sunyi, debu tebal, bayangan berkeliaran'],
@@ -57,12 +57,11 @@ class AIEngine {
         ];
 
         $typeKeys = array_keys($types);
-        $typeIdx = self::seededRand($locationId . '_type', 0, count($typeKeys) - 1);
-        $type = $typeKeys[$typeIdx];
+        $type = $forcedType && isset($types[$forcedType]) ? $forcedType : $typeKeys[self::seededRand($locationId . '_type', 0, count($typeKeys) - 1)];
         [$name, $desc] = $types[$type];
+        if ($forcedName) $name = $forcedName;
 
-        // Generate sub-areas
-        $subAreaCount = self::seededRand($locationId . '_sub', 2, 5);
+        $subAreaCount = $forcedSubCount > 0 ? $forcedSubCount : self::seededRand($locationId . '_sub', 2, 5);
         $subAreas = self::generateSubAreas($locationId, $type, $subAreaCount, $depth);
 
         // Danger level scales with depth
@@ -78,7 +77,8 @@ class AIEngine {
             'sub_areas'   => $subAreas,
             'discovered'  => time(),
             'visited'     => 0,
-            'loot_pool'   => self::generateLootPool($locationId, $type, $depth),
+            'is_special'  => ($forcedName !== ''),
+            'loot_pool'   => self::generateLootPool($locationId, $type, $depth, ($forcedName !== '')),
         ];
     }
 
@@ -114,9 +114,37 @@ class AIEngine {
     }
 
     // ── LOOT POOL GENERATOR ────────────────────────
-    public static function generateLootPool(string $seed, string $locType, int $depth): array {
+    public static function generateLootPool(string $seed, string $locType, int $depth, bool $isSpecial = false): array {
         $pool = [];
         $count = self::seededRand($seed . '_lootcount', 3, 8);
+
+        // If special and AI exists, try generating unique items via AI
+        $player = PlayerManager::loadPlayer();
+        $aiConfig = $player['ai_config'] ?? null;
+        if ($isSpecial && $aiConfig && !empty($aiConfig['url'])) {
+             $prompt = "Hasilkan {$count} item unik yang mungkin ditemukan di {$locType} dengan tingkat kedalaman {$depth}.
+Berikan respon JSON ARRAY object: [{\"name\": \"...\", \"desc\": \"...\", \"rarity\": \"(common|uncommon|rare|epic|legendary)\"}, ...]";
+             $resp = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+             $aiItems = json_decode($resp, true);
+             if (json_last_error() === JSON_ERROR_NONE && is_array($aiItems)) {
+                 foreach ($aiItems as $j => $aiItem) {
+                     $rarity = $aiItem['rarity'] ?? 'rare';
+                     $basePrice = self::calculateBasePrice($rarity, $depth);
+                     $pool[] = [
+                         'id' => $seed . '_ai_' . $j,
+                         'name' => $aiItem['name'] ?? 'Benda Misterius',
+                         'description' => $aiItem['desc'] ?? 'Sulit didefinisikan.',
+                         'category' => 'Special',
+                         'rarity' => $rarity,
+                         'base_price' => (int)($basePrice * (0.9 + (rand(0,20)/100))),
+                         'weight' => rand(1, 5),
+                         'condition' => self::getCondition($seed . '_ai_cond_' . $j, $depth),
+                         'quantity' => 1
+                     ];
+                 }
+                 return $pool;
+             }
+        }
 
         for ($i = 0; $i < $count; $i++) {
             $item = self::generateItem($seed . '_item' . $i, $locType, $depth);
@@ -484,6 +512,27 @@ class AIEngine {
     // ── EXPLORATION NARRATIVE ─────────────────────
     public static function generateNarrative(array $location, array $subArea, array $foundItems): string {
         $danger = $subArea['danger'];
+        
+        // Use AI if special location
+        if (!empty($location['is_special'])) {
+            $player = PlayerManager::loadPlayer();
+            $aiConfig = $player['ai_config'] ?? null;
+            if ($aiConfig && !empty($aiConfig['url'])) {
+                $itemNames = array_map(fn($it) => $it['name'], $foundItems);
+                $prompt = "Buat narasi pendek atmosferik (max 3 kalimat) saat pemain memasuki {$subArea['name']} di dalam {$location['name']} ({$location['description']}).
+Bahaya level: {$danger}/10. 
+Item ditemukan: " . implode(", ", $itemNames) . ".
+Bahasa Indonesia, gaya terminal RPG.";
+                $narrative = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+                if ($narrative) {
+                    if (count($foundItems) > 0) {
+                        $narrative .= "\n\nKamu menemukan: " . implode(", ", $itemNames);
+                    }
+                    return $narrative;
+                }
+            }
+        }
+
         $templates = [
             "Kamu memasuki {$subArea['name']} dengan hati-hati. Debu tebal mengapung di udara dingin.",
             "Langkah kakimu bergema di {$subArea['name']}. Semakin dalam, semakin terasa ada yang mengawasi.",
@@ -540,16 +589,15 @@ class WorldManager {
         return $location;
     }
 
-    public static function getAvailableLocations(int $count = 5): array {
+    public static function getAvailableLocations(int $count = 8): array {
         $world = self::loadWorld();
-        $existing = array_slice(array_values($world['locations'] ?? []), 0, 3);
-
-        // Always offer some new unexplored locations
-        $newCount = max(2, $count - count($existing));
+        $existing = array_values($world['locations'] ?? []);
+        
+        // Generate 3 new 'rumors' every time
         $newLocs = [];
-        for ($i = 0; $i < $newCount; $i++) {
-            $depth = rand(1, 4);
-            $tmpId = 'loc_' . substr(md5(uniqid()), 0, 8);
+        for ($i = 0; $i < 3; $i++) {
+            $depth = rand(1, 6);
+            $tmpId = 'rumor_' . substr(md5(uniqid()), 0, 8);
             $newLocs[] = AIEngine::generateLocation($tmpId, $depth);
         }
 
@@ -576,17 +624,21 @@ class WorldManager {
         $foundItems = [];
 
         if (!empty($lootPool) && !$subArea['explored']) {
-            $itemCount = rand(0, min(3, count($lootPool)));
-            $pickedIdxs = array_rand($lootPool, max(1, $itemCount));
-            if (!is_array($pickedIdxs)) $pickedIdxs = [$pickedIdxs];
-            foreach ($pickedIdxs as $idx) {
-                if (isset($lootPool[$idx])) {
-                    $foundItems[] = $lootPool[$idx];
-                    // Remove from pool so won't be found again easily
-                    unset($location['loot_pool'][$idx]);
+            $itemLimit = min(3, count($lootPool));
+            $itemCount = rand(0, $itemLimit);
+            
+            if ($itemCount > 0) {
+                $pickedIdxs = array_rand($lootPool, $itemCount);
+                if (!is_array($pickedIdxs)) $pickedIdxs = [$pickedIdxs];
+                foreach ($pickedIdxs as $idx) {
+                    if (isset($lootPool[$idx])) {
+                        $foundItems[] = $lootPool[$idx];
+                        // Remove from pool so won't be found again easily
+                        unset($location['loot_pool'][$idx]);
+                    }
                 }
+                $location['loot_pool'] = array_values($location['loot_pool']);
             }
-            $location['loot_pool'] = array_values($location['loot_pool']);
         }
 
         $subArea['explored'] = true;
@@ -606,6 +658,23 @@ class WorldManager {
     public static function saveLocationToWorld(array $location): void {
         $world = self::loadWorld();
         $world['locations'][$location['id']] = $location;
+        self::saveWorld($world);
+    }
+
+    public static function addPurchasedMaps(array $mapData): void {
+        $world = self::loadWorld();
+        // Generate 5 locations for this map
+        for ($i = 0; $i < 5; $i++) {
+            $depth    = (int)($mapData['depth'] ?? 5);
+            $subCount = (int)($mapData['sub_count'] ?? 5);
+            $type     = $mapData['type'] ?? 'ancient_temple';
+            $locId    = 'purchased_' . uniqid() . '_' . $i;
+            
+            $locationName = $mapData['name'] . " // " . (['Area Terlarang', 'Zonasi Merah', 'Sektor ' . rand(10,99), 'Pusat Runtuhan', 'Batas Luar'][$i] ?? 'Sektor ' . $i);
+
+            $location = AIEngine::generateLocation($locId, rand(max(1, $depth - 2), $depth + 2), $subCount, $type, $locationName);
+            $world['locations'][$locId] = $location;
+        }
         self::saveWorld($world);
     }
 }
@@ -663,6 +732,108 @@ class PlayerManager {
         self::addXP($player, 5);
         return true;
     }
+
+    public static function saveAIConfig(array &$player, string $url, string $model): void {
+        $player['ai_config'] = [
+            'url' => $url,
+            'model' => $model,
+            'updated_at' => time()
+        ];
+        self::savePlayer($player);
+    }
+}
+
+// ═══════════════════════════════════════════════════
+//  OLLAMA MANAGER
+// ═══════════════════════════════════════════════════
+class OllamaManager {
+    public static $lastError = '';
+
+    public static function fetchModels(string $url): array {
+        self::$lastError = '';
+        $response = false;
+
+        if (function_exists('curl_init')) {
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 5);
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err = curl_error($ch);
+            curl_close($ch);
+
+            if ($httpCode !== 200) {
+                self::$lastError = "HTTP Error: $httpCode " . ($err ?: '');
+            }
+        } elseif (ini_get('allow_url_fopen')) {
+            $context = stream_context_create([
+                'http' => ['timeout' => 5, 'ignore_errors' => true]
+            ]);
+            $response = @file_get_contents($url, false, $context);
+            if ($response === false) {
+                $err = error_get_last();
+                self::$lastError = "Fopen Error: " . ($err['message'] ?? 'Unknown');
+            }
+        } else {
+            self::$lastError = "CURL extension not installed and allow_url_fopen is disabled.";
+            return [];
+        }
+
+        if ($response) {
+            $data = json_decode($response, true);
+            if (json_last_error() === JSON_ERROR_NONE) {
+                return $data['models'] ?? [];
+            }
+            self::$lastError = "JSON Decode Error: " . json_last_error_msg();
+        }
+        
+        return [];
+    }
+
+    public static function generateResponse(string $configUrl, string $model, string $prompt): string {
+        $baseUrl = str_replace('/api/tags', '', $configUrl);
+        if (substr($baseUrl, -1) !== '/') $baseUrl .= '/';
+        $apiUrl = $baseUrl . 'api/generate';
+
+        $payload = [
+            'model' => $model,
+            'prompt' => $prompt,
+            'stream' => false,
+            'options' => [
+                'temperature' => 0.8,
+                'num_predict' => 250
+            ]
+        ];
+
+        $jsonPayload = json_encode($payload);
+
+        if (function_exists('curl_init')) {
+            $ch = curl_init($apiUrl);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonPayload);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+            $response = curl_exec($ch);
+            curl_close($ch);
+        } else {
+            $context = stream_context_create([
+                'http' => [
+                    'method' => 'POST',
+                    'header' => 'Content-Type: application/json',
+                    'content' => $jsonPayload,
+                    'timeout' => 20
+                ]
+            ]);
+            $response = @file_get_contents($apiUrl, false, $context);
+        }
+
+        if ($response) {
+            $data = json_decode($response, true);
+            return $data['response'] ?? '';
+        }
+        return '';
+    }
 }
 
 // ═══════════════════════════════════════════════════
@@ -679,6 +850,16 @@ if ($action === 'set_name' && !empty($_POST['name'])) {
     PlayerManager::savePlayer($player);
     $output = "✓ Nama diset: {$player['name']}";
     $action = 'home';
+}
+
+if ($action === 'save_ai_config') {
+    $url   = $_POST['ollama_url'] ?? '';
+    $model = $_POST['ollama_model'] ?? '';
+    if ($url && $model) {
+        PlayerManager::saveAIConfig($player, $url, $model);
+        $output = "✓ Konfigurasi AI disimpan: {$model}";
+    }
+    $action = 'ai_setup';
 }
 
 if ($action === 'explore_world') {
@@ -713,6 +894,29 @@ if ($action === 'explore_area' && isset($_POST['area_idx'])) {
 
 if ($action === 'shop') {
     $_SESSION['shop_seed'] = uniqid();
+    unset($_SESSION['merchant_talk']); // Force refresh greeting
+    
+    // Generate AI Greeting if configured
+    $aiConfig = $player['ai_config'] ?? null;
+    if ($aiConfig && !empty($aiConfig['url']) && !empty($aiConfig['model'])) {
+        $prompt = "Kamu adalah Zephyron, merchant yang sangat pelit dan suka mencibir di dunia post-apocalyptic. Pemain (" . $player['name'] . ") masuk ke tokomu. Berikan 1 kalimat salam pembuka yang pendek, sinis, meremehkan barang bawaan pemain, dan menunjukkan sifat pelitmu yang tidak mau rugi sedikitpun. Gunakan Bahasa Indonesia.";
+        $aiGreeting = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+        if ($aiGreeting) {
+            $_SESSION['merchant_talk'] = trim($aiGreeting, '" ');
+        }
+    }
+    
+    // Fallback greetings if AI fails or not configured
+    if (!isset($_SESSION['merchant_talk'])) {
+        $fallbacks = [
+            "Hmph, " . $player['name'] . "... Sampah apa lagi yang kau bawa hari ini? Jangan harap aku bayar mahal.",
+            "Cepat tunjukkan barangmu. Waktuku terlalu berharga untuk melihat rongsokan tidak berguna.",
+            "Masuk saja. Tapi ingat, emas itu sulit dicari, tidak seperti nyawamu di reruntuhan.",
+            "Kulihat kau membawa tumpukan debu lagi. Baiklah, kulihat seberapa tak bergunanya itu.",
+            "Jangan buang-buang waktuku dengan tawaran konyol. Paham?"
+        ];
+        $_SESSION['merchant_talk'] = $fallbacks[array_rand($fallbacks)];
+    }
 }
 
 if ($action === 'sell_item' && isset($_POST['inv_idx'])) {
@@ -721,24 +925,191 @@ if ($action === 'sell_item' && isset($_POST['inv_idx'])) {
     if ($item) {
         $seed = $_SESSION['shop_seed'] ?? uniqid();
         $eval = AIEngine::merchantEvaluate($item, $seed);
-        $_SESSION['pending_sale'] = ['idx' => $idx, 'item' => $item, 'eval' => $eval];
+        $_SESSION['pending_sale'] = [
+            'idx' => $idx, 
+            'item' => $item, 
+            'eval' => $eval, 
+            'negotiated' => false,
+            'nego_turns' => 0,
+            'original_offer' => $eval['offer']
+        ];
     }
     $action = 'confirm_sale';
 }
 
 if ($action === 'confirm_sell' && isset($_SESSION['pending_sale'])) {
     $sale = $_SESSION['pending_sale'];
-    if (PlayerManager::sellItem($player, $sale['idx'], $sale['eval']['offer'])) {
+    // Final offer might have been changed by negotiation
+    $offer = $sale['eval']['offer'];
+    if (PlayerManager::sellItem($player, $sale['idx'], $offer)) {
         PlayerManager::savePlayer($player);
-        $output = "✓ Terjual: {$sale['item']['name']} +{$sale['eval']['offer']} gold";
+        $_SESSION['merchant_notif'] = "✓ Terjual: " . $sale['item']['name'] . " (+{$offer} gold)";
     }
     unset($_SESSION['pending_sale']);
     $action = 'shop';
 }
 
+if ($action === 'negotiate_offer' && isset($_SESSION['pending_sale'])) {
+    $sale = &$_SESSION['pending_sale'];
+    $playerOffer = (int)($_POST['player_offer'] ?? 0);
+    $currentOffer = $sale['eval']['offer'];
+
+    // If player offers less or equal to merchant's offer, merchant immediately accepts!
+    if ($playerOffer > 0 && $playerOffer <= $currentOffer) {
+        if (PlayerManager::sellItem($player, $sale['idx'], $playerOffer)) {
+            PlayerManager::savePlayer($player);
+            
+            $aiConfig = $player['ai_config'] ?? null;
+            $aiOutput = "";
+            
+            if ($aiConfig && !empty($aiConfig['url']) && !empty($aiConfig['model'])) {
+                $prompt = "Kamu adalah Zephyron, merchant yang sangat pelit dan suka mencibir. Pemain baru saja menawar harga {$playerOffer} Gold untuk item {$sale['item']['name']}, padahal harga tawaranmu sebelumnya LEBIH TINGGI yaitu {$currentOffer} Gold. Kamu merasa sangat puas mendapat keuntungan lebih dari transaksi ini. Berikan 1 kalimat dialog pendek Bahasa Indonesia yang menunjukkan kepuasanmu menyambar tawaran rendah itu dengan nada sinis.";
+                $aiOutput = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+            }
+
+            if (!$aiOutput) {
+                $closings = [
+                    "Hah! Kau tawar lebih rendah dari hargaku? Tentu saja aku terima. Dasar pemain amatir.",
+                    "Kesepakatan yang sangat menguntungkan... bagiku. Sini barang itu.",
+                    "Tawaran yang bodoh, tapi aku menyukainya. Deal!",
+                    "Sepertinya kau sedang butuh emas cepat ya? Baiklah, aku tidak akan menolak keuntungan cuma-cuma ini.",
+                    "Bisnis yang bagus. Bagiku, bukan bagimu."
+                ];
+                $aiOutput = $closings[array_rand($closings)];
+            }
+            
+            $_SESSION['merchant_talk'] = $aiOutput;
+            $_SESSION['merchant_notif'] = "✓ Terjual: " . $sale['item']['name'] . " (+{$playerOffer} gold)";
+        }
+        unset($_SESSION['pending_sale']);
+        $action = 'shop';
+    } else {
+        $aiConfig = $player['ai_config'] ?? null;
+        if ($aiConfig && !empty($aiConfig['url']) && !empty($aiConfig['model'])) {
+        $item = $sale['item'];
+        $currentOffer = $sale['eval']['offer'];
+        $sale['nego_turns']++;
+        $turns = $sale['nego_turns'];
+        
+        $prompt = "Kamu adalah Zephyron, merchant yang sangat pelit dan suka mencibir di dunia post-apocalyptic. Kamu sedang bernegosiasi.
+Karakter: Sangat pelit, sinis, meremehkan barang pemain, dan cepat marah jika pemain meminta harga terlalu tinggi. Gunakan Bahasa Indonesia.
+
+ITEM: {$item['name']} | KUALITAS: {$item['rarity']} | KONDISI: {$item['condition']}
+ESTIMASI HARGA PASAR: {$item['base_price']} Gold
+TAWARAN AWALMU: {$sale['original_offer']} Gold
+TAWARANMU SEKARANG: {$currentOffer} Gold
+TAWARAN YANG DIMINTA PEMAIN: {$playerOffer} Gold
+JUMLAH NEGOSIASI SEBELUMNYA: " . ($turns - 1) . " kali.
+
+INSTRUKSI MOOD:
+1. Jika ini negosiasi ke-1 atau ke-2, kamu masih cukup sabar, tapi jangan beri harga lebih dari pasar kecuali item LEGENDARY.
+2. Jika ini negosiasi ke-3 ke atas, kamu mulai kesal. Kamu bisa MENURUNKAN tawaranmu dari harga sekarang sebagai hukuman karena pemain terlalu serakah.
+3. Kabar buruk bagi pemain: Jika tawaran mereka sangat tidak masuk akal (misal 5x lipat harga tawaranmu), kamu akan MARAH dan menolak membeli barang ini (REJECT).
+4. Gunakan dialog yang natural, singkat, dan mencerminkan mood sesuai jumlah percobaan negosiasi.
+
+FORMAT RESPON:
+[Dialog Zephyron]
+---
+NEW_OFFER: [Angka saja]
+DECISION: [ACCEPT/COUNTER/REJECT]";
+
+        $aiResponse = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+        
+        if ($aiResponse) {
+            // Parse response
+            $parts = explode('---', $aiResponse);
+            $dialog = trim($parts[0] ?? "Hmm... biarkan aku berpikir.");
+            
+            $newOffer = $currentOffer;
+            $decision = 'COUNTER';
+            
+            if (preg_match('/NEW_OFFER:\s*(\d+)/i', $aiResponse, $matches)) {
+                $newOffer = (int)$matches[1];
+            }
+            if (preg_match('/DECISION:\s*(\w+)/i', $aiResponse, $matches)) {
+                $decision = strtoupper(trim($matches[1]));
+            }
+
+            $sale['eval']['comment'] = $dialog;
+            $sale['eval']['offer'] = $newOffer;
+            $sale['eval']['mood'] = "NEGO (" . $decision . ")";
+            
+            if ($decision === 'ACCEPT') {
+                $output = "AI Merchant MENERIMA tawaranmu!";
+            } elseif ($decision === 'REJECT') {
+                $output = "AI Merchant MENOLAK negosiasi.";
+            } else {
+                $output = "AI Merchant memberikan penawaran balik.";
+            }
+        } else {
+            $output = "Gagal terhubung ke AI Local untuk negosiasi.";
+        }
+    } else {
+        $output = "Aktifkan Konfigurasi AI di AI Settings untuk fitur negosiasi!";
+    }
+    $action = 'confirm_sale';
+    }
+}
+
 if ($action === 'cancel_sale') {
     unset($_SESSION['pending_sale']);
     $action = 'shop';
+}
+
+if ($action === 'map_shop') {
+    $aiConfig = $player['ai_config'] ?? null;
+    if ($aiConfig && !empty($aiConfig['url']) && !empty($aiConfig['model'])) {
+        $validTypes = "abandoned_office, old_mansion, collapsed_warehouse, subway_ruins, ancient_temple, dungeon_entrance, dungeon_chamber, underground_lab, forgotten_library, cursed_crypt";
+        $prompt = "Kamu adalah Zephyron, penguasa rahasia dan penjual peta kuno. Berikan 6 penawaran peta reruntuhan misterius. 
+Untuk setiap peta, berikan:
+1. Nama Peta (Contoh: Peta Kuil Cahaya Hilang)
+2. Lore singkat (Contoh: Konon di sana emas mencair seperti air)
+3. Harga (Antara 800 - 6000 Gold)
+4. Kedalaman (Tingkat kesulitan, antara 5 - 12)
+5. Sub-count (Jumlah ruangan per lokasi, antara 5 - 10)
+6. Type (Pilih SATU yang paling relevan dari: {$validTypes})
+
+Berikan respon dalam format JSON ARRAY object saja, tanpa teks lain:
+[{\"name\": \"...\", \"lore\": \"...\", \"price\": 1000, \"depth\": 7, \"sub_count\": 8, \"type\": \"...\"}, ...]";
+        
+        $response = OllamaManager::generateResponse($aiConfig['url'], $aiConfig['model'], $prompt);
+        $deals = json_decode($response, true);
+        if (json_last_error() === JSON_ERROR_NONE && !empty($deals)) {
+            $_SESSION['map_deals'] = $deals;
+        }
+    }
+
+    // Fallback if AI fails
+    if (empty($_SESSION['map_deals'])) {
+        $_SESSION['map_deals'] = [
+            ['name' => 'Peta Labirin Besi', 'lore' => 'Bekas pabrik senjata yang masih memiliki sistem keamanan aktif.', 'price' => 1200, 'depth' => 6, 'sub_count' => 5, 'type' => 'collapsed_warehouse'],
+            ['name' => 'Arsip Kota Tenggelam', 'lore' => 'Peta wilayah bawah laut yang kini mengering, tersohor dengan permatanya.', 'price' => 2500, 'depth' => 8, 'sub_count' => 7, 'type' => 'subway_ruins'],
+            ['name' => 'Naskah Kuil Matahari', 'lore' => 'Lokasi pemujaan kuno yang menyimpan emas murni.', 'price' => 4000, 'depth' => 10, 'sub_count' => 8, 'type' => 'ancient_temple'],
+            ['name' => 'Peta Menara Bayangan', 'lore' => 'Tempat paling berbahaya, penuh dengan artefak kegelapan.', 'price' => 5500, 'depth' => 12, 'sub_count' => 10, 'type' => 'cursed_crypt'],
+            ['name' => 'Dokumen Reaktor Tua', 'lore' => 'Peta instalasi nuklir lama, banyak komponen elektronik langka.', 'price' => 1800, 'depth' => 7, 'sub_count' => 6, 'type' => 'underground_lab'],
+            ['name' => 'Legenda Kastel Awan', 'lore' => 'Reruntuhan di pegunungan tinggi yang jarang terjamah.', 'price' => 3200, 'depth' => 9, 'sub_count' => 7, 'type' => 'old_mansion'],
+        ];
+    }
+    $action = 'show_map_shop';
+}
+
+if ($action === 'buy_map' && isset($_POST['map_idx'])) {
+    $idx = (int)$_POST['map_idx'];
+    $deals = $_SESSION['map_deals'] ?? [];
+    if (isset($deals[$idx])) {
+        $map = $deals[$idx];
+        if ($player['gold'] >= $map['price']) {
+            $player['gold'] -= $map['price'];
+            WorldManager::addPurchasedMaps($map);
+            PlayerManager::savePlayer($player);
+            $_SESSION['merchant_notif'] = "✓ Pembelian Berhasil: " . $map['name'] . ". 5 Lokasi baru telah ditambahkan ke Peta Dunia!";
+            $_SESSION['merchant_talk'] = "Pilihan yang bijak. Informasi ini akan membuka jalan bagi kekayaanmu... atau kuburanmu.";
+            unset($_SESSION['map_deals'][$idx]);
+        } else {
+            $_SESSION['merchant_talk'] = "Kau tidak punya cukup emas untuk pengetahuan berharga ini, teman.";
+        }
+    }
+    $action = 'show_world';
 }
 
 // ═══════════════════════════════════════════════════
@@ -902,6 +1273,24 @@ function inventorySize(array $player): string {
     font-size: 20px;
     color: var(--green);
     border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+    padding-bottom: 4px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+
+  /* Typewriter Effect */
+  .typewriter {
+    display: inline;
+    border-right: 2px solid var(--green);
+    white-space: pre-wrap;
+    animation: blink-cursor 0.8s step-end infinite;
+  }
+
+  @keyframes blink-cursor {
+    from, to { border-color: transparent }
+    50% { border-color: var(--green); }
+  }
     padding-bottom: 6px;
     margin-bottom: 12px;
     letter-spacing: 1px;
@@ -934,7 +1323,10 @@ function inventorySize(array $player): string {
     border-radius: 2px;
   }
   .loc-card:hover { border-color: var(--green); background: #002210; }
+  .loc-card.purchased-map { border-color: #fa0; box-shadow: 0 0 15px rgba(255, 170, 0, 0.15); }
+  .loc-card.purchased-map:hover { border-color: #ff0; background: #1a1400; }
   .loc-card .loc-name { color: var(--green); font-size: 15px; margin-bottom: 4px; }
+  .loc-card.purchased-map .loc-name { color: #fa0; }
   .loc-card .loc-desc { color: #888; font-size: 12px; line-height: 1.5; margin-bottom: 6px; }
   .loc-card .loc-meta { font-size: 11px; color: var(--dim); display: flex; justify-content: space-between; }
 
@@ -1064,11 +1456,14 @@ function inventorySize(array $player): string {
 
   /* ASCII art */
   .ascii {
-    font-family: 'VT323', monospace;
+    font-family: 'Share Tech Mono', monospace;
     color: var(--dim);
-    font-size: 16px;
-    line-height: 1.1;
-    margin-bottom: 10px;
+    font-size: 11px;
+    line-height: 1.25;
+    margin-bottom: 20px;
+    white-space: pre;
+    overflow-x: auto;
+    display: block;
   }
 
   /* Separator */
@@ -1122,9 +1517,87 @@ function inventorySize(array $player): string {
     margin-left: 5px;
     border-radius: 2px;
   }
+
+  /* AI Loading Overlay */
+  #ai-loading {
+    display: none;
+    position: fixed;
+    top: 0; left: 0; width: 100%; height: 100%;
+    background: rgba(0, 10, 5, 0.95);
+    z-index: 9999;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    font-family: 'VT323', monospace;
+    pointer-events: all; /* Block interactions below */
+    user-select: none;
+  }
+  body.loading-active {
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .loading-box {
+    border: 1px solid var(--green);
+    padding: 30px;
+    background: #001208;
+    text-align: center;
+    box-shadow: 0 0 30px rgba(0, 255, 100, 0.2);
+    max-width: 400px;
+    width: 90%;
+  }
+  .loading-title {
+    font-size: 24px;
+    color: var(--green);
+    margin-bottom: 20px;
+    letter-spacing: 2px;
+    animation: glow-pulse 2s infinite;
+  }
+  .loading-bar-container {
+    width: 100%;
+    height: 4px;
+    background: #002210;
+    margin-bottom: 15px;
+    overflow: hidden;
+  }
+  .loading-bar {
+    width: 40%;
+    height: 100%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+    animation: loading-slide 1.5s infinite ease-in-out;
+  }
+  .loading-text {
+    font-family: 'Share Tech Mono', monospace;
+    font-size: 13px;
+    color: var(--dim);
+  }
+  @keyframes loading-slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(250%); }
+  }
+  .loading-dots:after {
+    content: '.';
+    animation: dots 1.5s steps(5, end) infinite;
+  }
+  @keyframes dots {
+    0%, 20% { content: '.'; }
+    40% { content: '..'; }
+    60% { content: '...'; }
+    80%, 100% { content: ''; }
+  }
 </style>
 </head>
 <body>
+<div id="ai-loading">
+  <div class="loading-box">
+    <div class="loading-title" id="loading-title">👣 PERJALANAN DIMULAI</div>
+    <div class="loading-bar-container">
+      <div class="loading-bar"></div>
+    </div>
+    <div class="loading-text" id="loading-text">Menyiapkan perbekalan dan memetakan rute<span class="loading-dots"></span></div>
+    <div style="font-size:10px; color: #333; margin-top:10px;">SYSTEM STATUS: NAVIGATION ACTIVE // PATHFINDING...</div>
+  </div>
+</div>
 <div class="container">
 
 <!-- HEADER -->
@@ -1163,6 +1636,10 @@ function inventorySize(array $player): string {
     <button type="submit">🗺 Jelajahi Dunia</button>
   </form>
   <form method="post" style="display:inline">
+    <input type="hidden" name="action" value="map_shop">
+    <button type="submit" style="border-color:#fa0;color:#fa0">📜 Beli Map</button>
+  </form>
+  <form method="post" style="display:inline">
     <input type="hidden" name="action" value="inventory">
     <button type="submit">🎒 Inventaris</button>
   </form>
@@ -1170,17 +1647,21 @@ function inventorySize(array $player): string {
     <input type="hidden" name="action" value="shop">
     <button type="submit" class="btn-sell">🪙 Merchant</button>
   </form>
+  <form method="post" style="display:inline">
+    <input type="hidden" name="action" value="ai_setup">
+    <button type="submit" style="border-color:#48f;color:#48f">🤖 AI Settings</button>
+  </form>
 </div>
 
 <!-- ═══ HOME ═══ -->
 <?php if ($action === 'home'): ?>
 <div class="panel">
   <div class="ascii">
-╔═══════════════════════════════════════════════════╗
-║  SELAMAT DATANG DI RUINS EXPLORER                 ║
-║  Jelajahi reruntuhan, temukan harta, jual ke AI   ║
-║  Setiap lokasi di-generate secara unik oleh AI    ║
-╚═══════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
+║                                  SELAMAT DATANG DI RUINS EXPLORER                                  ║
+║                           Jelajahi reruntuhan, temukan harta, jual ke AI                           ║
+║                            Setiap lokasi di-generate secara unik oleh AI                           ║
+╚════════════════════════════════════════════════════════════════════════════════════════════════════╝
   </div>
   <div class="narrative">Nama kamu: <strong style="color:var(--green)"><?= htmlspecialchars($player['name']) ?></strong>
 
@@ -1208,14 +1689,31 @@ Jual barang-barang langkamu ke Merchant AI yang memiliki kepribadian dan mood be
 <?php elseif ($action === 'show_world'): ?>
 <div class="panel">
   <div class="panel-title">PETA DUNIA // PILIH LOKASI EKSPLORASI</div>
-  <div class="narrative">AI Engine telah men-generate <?= count($_SESSION['available_locs'] ?? []) ?> lokasi tersedia. Setiap lokasi memiliki sub-area unik, item tersembunyi, dan tingkat bahaya berbeda. Lokasi yang sudah dijelajahi akan tersimpan di dunia permanen.</div>
+  
+  <?php if (isset($_SESSION['merchant_talk'])): ?>
+  <div class="merchant-box" style="border-color:#fa0; padding:10px; margin-bottom:10px;">
+    <div style="font-size:11px; color:#fa0; margin-bottom:4px;">🧙 Zephyron:</div>
+    <div style="font-size:13px; font-style:italic;">"<?= htmlspecialchars($_SESSION['merchant_talk']) ?>"</div>
+    <?php unset($_SESSION['merchant_talk']); ?>
+  </div>
+  <?php endif; ?>
+
+  <?php if (isset($_SESSION['merchant_notif'])): ?>
+  <div style="margin-bottom:12px; padding:10px; background:rgba(0,255,100,0.1); border:1px solid rgba(0,255,100,0.2); color:var(--green); font-size:13px; font-family:'Share Tech Mono';">
+    <?= $_SESSION['merchant_notif'] ?>
+  </div>
+  <?php unset($_SESSION['merchant_notif']); ?>
+  <?php endif; ?>
+
+  <div class="narrative">Dunia telah ter-generate. Lokasi permanen tersimpan di memori, sementara 'Rumor' adalah lokasi baru yang belum tentu ada selamanya.</div>
   <div class="loc-grid">
     <?php foreach (($_SESSION['available_locs'] ?? []) as $i => $loc): ?>
     <form method="post">
       <input type="hidden" name="action" value="enter_location">
       <input type="hidden" name="loc_idx" value="<?= $i ?>">
       <button type="submit" style="width:100%;text-align:left;padding:0;border:none;background:transparent">
-        <div class="loc-card">
+        <?php $isPurchased = (strpos($loc['id'] ?? '', 'purchased_') === 0); ?>
+        <div class="loc-card <?= $isPurchased ? 'purchased-map' : '' ?>">
           <div class="loc-name">
             <?= htmlspecialchars($loc['name']) ?>
             <?= ($loc['visited'] ?? 0) > 0 ? '<span class="tag-visited">sudah dikunjungi</span>' : '<span class="tag-new">BARU</span>' ?>
@@ -1355,8 +1853,15 @@ Kunjungan sebelumnya: <?= $loc['visited'] > 0 ? $loc['visited'] . 'x' : 'Belum p
   <div class="merchant-box">
     <div class="merchant-name">🧙 Zephyron Si Pedagang</div>
     <div class="merchant-text">
-      <em>"Ah, <?= htmlspecialchars($player['name']) ?>... kamu kembali dengan barang rampasan. Mari kita lihat apa yang kamu bawa hari ini. Aku yang menentukan harganya — bukan kamu."</em>
+      <?php $text = $_SESSION['merchant_talk'] ?? '...'; ?>
+      <em class="typewriter-container">"<span class="typewriter" data-text="<?= htmlspecialchars($text) ?>"></span>"</em>
     </div>
+    <?php if (isset($_SESSION['merchant_notif'])): ?>
+      <div style="margin-top:10px; padding:8px; background:rgba(0,255,100,0.1); border:1px solid rgba(0,255,100,0.2); color:var(--green); font-size:12px; font-family:'Share Tech Mono';">
+        <?= $_SESSION['merchant_notif'] ?>
+      </div>
+      <?php unset($_SESSION['merchant_notif']); ?>
+    <?php endif; ?>
   </div>
 
   <?php if ($action === 'confirm_sale' && isset($_SESSION['pending_sale'])): ?>
@@ -1364,7 +1869,9 @@ Kunjungan sebelumnya: <?= $loc['visited'] > 0 ? $loc['visited'] . 'x' : 'Belum p
   <div style="border:1px solid <?= $rc ?>;padding:14px;margin-bottom:12px;background:<?= $rc ?>0a;">
     <div style="color:<?= $rc ?>;font-size:16px;margin-bottom:8px"><?= htmlspecialchars($item['name']) ?></div>
     <div style="color:#888;font-size:12px;margin-bottom:10px"><?= htmlspecialchars($item['description']) ?></div>
-    <div class="merchant-text" style="margin-bottom:10px;font-style:italic;color:#bbb">"<?= htmlspecialchars($eval['comment']) ?>"</div>
+    <div class="merchant-text" style="margin-bottom:10px;font-style:italic;color:#bbb">
+      "<span class="typewriter" data-text="<?= htmlspecialchars($eval['comment']) ?>"></span>"
+    </div>
     <div style="display:flex;gap:20px;align-items:center;font-size:14px">
       <span style="color:var(--dim)">Mood Merchant: <strong style="color:var(--warn)"><?= strtoupper($eval['mood']) ?></strong></span>
       <span style="color:var(--dim)">Penawaran: <strong style="color:var(--legend)"><?= number_format($eval['offer']) ?> Gold</strong></span>
@@ -1381,8 +1888,32 @@ Kunjungan sebelumnya: <?= $loc['visited'] > 0 ? $loc['visited'] . 'x' : 'Belum p
         <button type="submit">✗ Tolak</button>
       </form>
     </div>
+
+    <?php 
+    $decision = $eval['mood'] ?? '';
+    $canNegotiate = (strpos($decision, 'REJECT') === false && strpos($decision, 'ACCEPT') === false);
+    ?>
+
+    <?php if (isset($player['ai_config']['model'])): ?>
+    <div class="sep"></div>
+    <?php if ($canNegotiate): ?>
+        <div style="font-size:12px;color:var(--dim);margin-bottom:10px;">💬 TAWAR HARGA (Percobaan ke-<?= $sale['nego_turns'] + 1 ?>):</div>
+        <form method="post" style="display:flex;gap:8px;align-items:center">
+          <input type="hidden" name="action" value="negotiate_offer">
+          <input type="number" name="player_offer" value="<?= $eval['offer'] ?>" style="background:#001208; border:1px solid #48f; color:#48f; padding:5px 10px; border-radius:3px; outline:none; width:120px;" min="1">
+          <button type="submit" style="border-color:#48f; color:#48f;">⚡ Nego dengan AI</button>
+        </form>
+    <?php else: ?>
+        <div style="background: rgba(255,0,0,0.1); border: 1px solid var(--danger); padding: 8px; color: var(--danger); font-size: 12px;">
+            ⚠️ Negosiasi berakhir. Zephyron sudah membuat keputusan final.
+        </div>
+    <?php endif; ?>
+    <?php else: ?>
+    <div class="sep"></div>
+    <div style="font-size:11px;color:#555">💡 Ingin tawar-menawar? Hubungkan AI Local di menu <span style="color:#48f">AI Settings</span>.</div>
+    <?php endif; ?>
   </div>
-  <?php endif; ?>
+<?php endif; ?>
 
   <?php if (empty($player['inventory'])): ?>
   <div class="empty">[ Inventaris kosong — tidak ada yang bisa dijual ]</div>
@@ -1408,6 +1939,110 @@ Kunjungan sebelumnya: <?= $loc['visited'] > 0 ? $loc['visited'] . 'x' : 'Belum p
   <?php endif; ?>
 </div>
 
+<!-- ═══ MAP SHOP ═══ -->
+<?php elseif ($action === 'show_map_shop'): ?>
+<div class="panel">
+  <div class="panel-title">INFORMATION BROKER // ZEPHYRON</div>
+  <div class="narrative">Zephyron memutar sebuah gulungan tua. *"Dunia ini jauh lebih luas dari yang kau kira, Penjelajah. Peta-peta ini adalah hasil riset bertahun-tahun. Harganya mahal, tapi isinya... tak ternilai."*</div>
+
+  <div class="merchant-box" style="border-color:#fa0;">
+    <div style="font-family: 'VT323', monospace; font-size: 18px; color: #fa0; margin-bottom:10px;">📜 DAFTAR PETA TERSEDIA</div>
+    
+    <div class="loc-grid">
+      <?php foreach (($_SESSION['map_deals'] ?? []) as $i => $m): ?>
+      <div class="loc-card" style="border-color:rgba(255,170,0,0.3);">
+        <div class="loc-name" style="color:#fa0;"><?= htmlspecialchars($m['name'] ?? 'Peta Tanpa Nama') ?></div>
+        <div class="loc-desc" style="color:#ccc; font-style:italic; margin-bottom:10px;">"<?= htmlspecialchars($m['lore'] ?? 'Cerita hilang dalam debu.') ?>"</div>
+        <div style="font-size:12px; margin-bottom:10px;">
+          <span style="color:var(--dim)">Kedalaman Estimasi:</span> <span style="color:var(--white)"><?= $m['depth'] ?? '???' ?> Sub-area</span><br>
+          <span style="color:var(--dim)">Isi:</span> <span style="color:var(--white)">5 Lokasi Strategis</span>
+        </div>
+        <form method="post">
+          <input type="hidden" name="action" value="buy_map">
+          <input type="hidden" name="map_idx" value="<?= $i ?>">
+          <button type="submit" class="btn-sell" style="width:100%;" <?= $player['gold'] < ($m['price'] ?? 999999) ? 'disabled' : '' ?>>
+            💰 <?= number_format($m['price'] ?? 0) ?> Gold
+          </button>
+        </form>
+      </div>
+      <?php endforeach; ?>
+    </div>
+  </div>
+
+  <div class="sep"></div>
+  <div style="font-size:12px; color:var(--dim);">
+    💡 Setiap peta yang dibeli akan langsung membuka 5 lokasi permanen di Peta Dunia dengan tingkat kesulitan (kedalaman) yang tinggi.
+  </div>
+</div>
+
+<!-- ═══ AI SETUP ═══ -->
+<?php elseif ($action === 'ai_setup'): ?>
+<div class="panel">
+  <div class="panel-title">KONFIGURASI AI LOCAL // OLLAMA</div>
+  <div class="narrative">Hubungkan Ruins Explorer dengan local AI engine kamu menggunakan Ollama. Ini akan memungkinkan narasi yang lebih dinamis dan interaksi yang lebih cerdas di masa depan.
+  
+  Default Ollama API Tags URL: <code>http://172.18.0.1:11434/api/tags</code></div>
+
+  <div class="merchant-box" style="border-color:#48f; background: #08101a;">
+    <div style="font-family: 'VT323', monospace; font-size: 18px; color: #48f; margin-bottom:10px;">⚙ PENGATURAN OLLAMA</div>
+    
+    <form method="post" style="display:flex; flex-direction:column; gap:15px;">
+      <input type="hidden" name="action" value="ai_setup">
+      <div>
+        <label style="display:block; font-size:12px; color:var(--dim); margin-bottom:5px;">Ollama API/Tags URL:</label>
+        <input type="text" name="fetch_url" style="width:100%;" value="<?= htmlspecialchars($_POST['fetch_url'] ?? $player['ai_config']['url'] ?? 'http://172.18.0.1:11434/api/tags') ?>">
+      </div>
+      <div>
+        <button type="submit" name="fetch_models" value="1" class="btn" style="border-color:#48f; color:#48f;">🔍 Ambil Daftar Model</button>
+      </div>
+    </form>
+
+    <?php 
+    $models = [];
+    if (isset($_POST['fetch_models'])) {
+        $models = OllamaManager::fetchModels($_POST['fetch_url']);
+        if (empty($models)) {
+            $err = OllamaManager::$lastError ?: 'Gagal menghubungi Ollama. Pastikan Ollama berjalan dan URL benar.';
+            echo '<div style="color:var(--danger); font-size:12px; margin-top:10px;">❌ ' . htmlspecialchars($err) . '</div>';
+        }
+    }
+    ?>
+
+    <?php if (!empty($models)): ?>
+    <div class="sep"></div>
+    <form method="post" style="display:flex; flex-direction:column; gap:15px;">
+      <input type="hidden" name="action" value="save_ai_config">
+      <input type="hidden" name="ollama_url" value="<?= htmlspecialchars($_POST['fetch_url']) ?>">
+      
+      <div>
+        <label style="display:block; font-size:12px; color:var(--dim); margin-bottom:5px;">Pilih Model AI:</label>
+        <select name="ollama_model" style="background:#001208; border:1px solid var(--green); color:var(--green); font-family:'Share Tech Mono'; padding:6px; width:100%; border-radius:2px; outline:none;">
+          <?php foreach ($models as $m): ?>
+            <option value="<?= htmlspecialchars($m['name']) ?>" <?= (isset($player['ai_config']['model']) && $player['ai_config']['model'] == $m['name']) ? 'selected' : '' ?>>
+              <?= htmlspecialchars($m['name']) ?> (<?= round($m['size'] / (1024*1024*1024), 2) ?> GB)
+            </option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      
+      <div>
+        <button type="submit" class="btn" style="background:var(--green); color:var(--dark);">💾 Simpan Konfigurasi</button>
+      </div>
+    </form>
+    <?php elseif (isset($player['ai_config'])): ?>
+    <div class="sep"></div>
+    <div style="font-size:13px;">
+      <span style="color:var(--dim)">Model Aktif:</span> <strong style="color: #48f;"><?= htmlspecialchars($player['ai_config']['model']) ?></strong><br>
+      <span style="color:var(--dim)">Endpoint:</span> <span style="font-size:11px; opacity:0.7;"><?= htmlspecialchars($player['ai_config']['url']) ?></span>
+    </div>
+    <?php endif; ?>
+  </div>
+
+  <div class="sep"></div>
+  <div style="font-size:12px; color:var(--dim);">
+    💡 <strong>Note:</strong> Saat ini AI Settings digunakan untuk integrasi masa depan. Hasil eksplorasi dan harga merchant masih menggunakan engine lokal deterministik untuk kecepatan dan stabilitas.
+  </div>
+</div>
 <?php endif; ?>
 
 <!-- PROMPT LINE -->
@@ -1417,5 +2052,80 @@ Kunjungan sebelumnya: <?= $loc['visited'] > 0 ? $loc['visited'] . 'x' : 'Belum p
 </div>
 
 </div><!-- /container -->
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const elements = document.querySelectorAll('.typewriter');
+    
+    elements.forEach(el => {
+        const text = el.getAttribute('data-text');
+        let i = 0;
+        const speed = 40; // ms per character
+
+        function type() {
+            if (i < text.length) {
+                el.textContent += text.charAt(i);
+                i++;
+                setTimeout(type, speed);
+            } else {
+                el.style.borderRight = 'none'; // Remove cursor when done
+            }
+        }
+        
+        if (text && text !== '...') {
+            type();
+        } else {
+            el.textContent = text;
+            el.style.borderRight = 'none';
+        }
+    });
+    // AI Loading Trigger
+    const forms = document.querySelectorAll('form');
+    const loadingOverlay = document.getElementById('ai-loading');
+    const lTitle = document.getElementById('loading-title');
+    const lText = document.getElementById('loading-text');
+    
+    forms.forEach(form => {
+        form.addEventListener('submit', (e) => {
+            const action = form.querySelector('input[name="action"]')?.value;
+            const aiActions = ['explore_area', 'sell_item', 'negotiate_offer', 'ai_setup', 'enter_location', 'buy_map', 'explore_world'];
+            
+            if (aiActions.includes(action)) {
+                // If already loading, prevent submission
+                if (document.body.classList.contains('loading-active')) {
+                    e.preventDefault();
+                    return;
+                }
+
+                // Dynamic text based on action
+                if (action === 'explore_area' || action === 'enter_location') {
+                    lTitle.textContent = '👣 MENELUSURI RERUNTUHAN';
+                    lText.innerHTML = 'Melangkah hati-hati melalui lorong gelap dan puing<span class="loading-dots"></span>';
+                } else if (action === 'sell_item' || action === 'negotiate_offer') {
+                    lTitle.textContent = '🪙 PROSES NEGOSIASI';
+                    lText.innerHTML = 'Zephyron sedang meneliti keaslian barangmu<span class="loading-dots"></span>';
+                } else if (action === 'buy_map' || action === 'explore_world') {
+                    lTitle.textContent = '📜 MENCARI RUMOR';
+                    lText.innerHTML = 'Membuka gulungan peta tua dan mendengarkan kabar angin<span class="loading-dots"></span>';
+                } else {
+                    lTitle.textContent = '⚙️ MEMPROSES DATA';
+                    lText.innerHTML = 'Sistem sedang menyeimbangkan parameter dunia<span class="loading-dots"></span>';
+                }
+
+                loadingOverlay.style.display = 'flex';
+                document.body.classList.add('loading-active');
+                
+                // Disable all buttons in the UI as a secondary measure
+                document.querySelectorAll('button, input[type="submit"]').forEach(btn => {
+                    btn.disabled = true;
+                    btn.style.opacity = '0.5';
+                    btn.style.cursor = 'not-allowed';
+                });
+            }
+        });
+    });
+});
+</script>
+
 </body>
 </html>

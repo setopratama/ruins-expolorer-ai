@@ -2,8 +2,10 @@
 > **Document Type:** Technical Handoff README for AI Agent  
 > **Project:** Ruins Explorer — Text-Based RPG with Local AI Engine (PHP)  
 > **Version:** 1.0.0  
-> **Handoff Date:** 2026-02-26  
-> **Status:** MVP Complete — Ready for Extension  
+- Created: 2026-02-26
+- Last Updated: 2026-02-28
+- Status: **Local AI Integration Phase (Ollama)**
+- Version: 1.1.0 (Neural Update)
 
 ---
 
@@ -14,7 +16,9 @@ Kamu menerima proyek **Ruins Explorer**, sebuah text-based RPG berbasis PHP deng
 ### Core Vision
 Pemain menjelajahi reruntuhan dunia fiksi (gedung tua, dungeon, kuil kuno), menemukan item dengan rarity system, dan menjual ke AI merchant yang memiliki kepribadian dinamis. Setiap lokasi ter-generate unik oleh AI dan tersimpan permanen — pemain selalu merasakan tempat baru.
 
-**Future goal yang belum diimplementasi:** NFT-ifikasi item (setiap item punya unique seed-based ID yang siap dijadikan token).
+**Current Phase:** Integrasi AI Lokal (Ollama). Game sekarang dapat terhubung ke server Ollama lokal untuk menghasilkan narasi dinamis, dialog merchant yang cerdas, dan penawaran peta yang unik.
+
+**Future goal:** NFT-ifikasi item (setiap item punya unique seed-based ID yang siap dijadikan token).
 
 ---
 
@@ -68,9 +72,14 @@ ruins_explorer.php
 │   ├── addXP()                   → Tambah XP + level up otomatis
 │   └── sellItem()                → Jual item (hapus dari inv, tambah gold)
 │
-└── Game Controller       ← HTTP Action Handler (procedural, bawah class)
+├── OllamaManager         ← Local AI Bridge
+│   ├── fetchModels()             → Ambil daftar model dari Ollama
+│   └── generateResponse()        → Kirim prompt ke AI Local
+│
+└── Game Controller       ← HTTP Action Handler
     └── Handles: home, set_name, explore_world, enter_location,
-                 explore_area, shop, sell_item, confirm_sell, cancel_sale
+                 explore_area, shop, sell_item, confirm_sell, cancel_sale,
+                 negotiate_offer, ai_setup, save_ai_config, buy_map, map_shop
 ```
 
 ---
@@ -126,17 +135,20 @@ document, antique, jewelry, artifact, crystal, weapon, armor,
 electronic, tool, chemical, misc, supply, relic, currency, painting
 ```
 
-### 5. Merchant AI Behavior
+### 5. Merchant AI Persona (Zephyron)
 
-Merchant menggunakan **mood system** (0.0–1.0 float dari seed):
-- `< 0.25` → **pelit** (tawaran ~30–50% dari base price)
-- `0.25–0.50` → **biasa** (tawaran ~40–60%)
-- `0.50–0.75` → **ramah** (tawaran ~55–75%)
-- `> 0.75` → **royal** (tawaran ~70–100%)
+Zephyron sekarang memiliki persona yang **pelit dan suka mencibir**.
+- **AI-Driven Greeting:** Salam pembuka di-generate oleh AI (jika terkoneksi) dengan prompt karakter spesifik.
+- **Negotiation System:** Pemain bisa menawar (negotiate). AI akan memutuskan untuk menerima (ACCEPT), menawar balik (COUNTER), atau marah dan menolak (REJECT) jika pemain terlalu serakah.
+- **Typewriter Effect:** Semua ucapan merchant menggunakan animasi mengetik untuk meningkatkan imersi.
 
-Multiplier final: `base_price × rarity_mult × condition_mult × mood_mult`
+### 6. Immersive Loading System
 
-Merchant **negotiable** jika mood > 0.4 (flag tersedia di response, belum diimplementasi dalam UI).
+Sistem loading "AI Processing" telah diganti dengan **Dynamic Traveling Loading**:
+- **Menelusuri Reruntuhan:** Muncul saat masuk ke dungeon.
+- **Proses Negosiasi:** Muncul saat berinteraksi dengan merchant.
+- **Mencari Rumor:** Muncul saat generate lokasi baru.
+- **Lockdown Mechanism:** Selama loading, interaksi UI dimatikan total untuk mencegah *dual response* (klik ganda).
 
 ---
 
@@ -263,7 +275,6 @@ Berikut fitur yang diminta owner tapi belum ada di v1.0.0:
 | Fitur | Deskripsi | Lokasi yang Tepat |
 |-------|-----------|-------------------|
 | **Combat System** | Battle random saat explore area berbahaya (danger ≥ 6) | `WorldManager::exploreSubArea()` → tambah combat roll |
-| **Negosiasi Harga** | Player bisa counter-offer ke merchant (UI sudah ada flag `negotiable`) | `AIEngine::merchantEvaluate()` + action `counter_offer` |
 | **Map Visual** | ASCII map sederhana yang tumbuh seiring eksplorasi | Tambah class `MapRenderer` |
 | **Save Slots** | Multiple save game | Rename `player.json` → `player_{slot}.json` |
 
